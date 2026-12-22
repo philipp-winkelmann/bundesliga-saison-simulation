@@ -53,6 +53,3 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
-
-# Daten bleiben lokal
-*.csv
