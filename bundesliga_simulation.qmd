@@ -1,0 +1,325 @@
+---
+title: "Bundesliga 2024/25: Poisson-Modell & Saison-Simulation"
+author: "Philipp Winkelmann"
+format: html
+execute:
+  warning: false
+  message: false
+---
+
+## Daten
+
+```{r setup}
+#| echo: true
+#| code-fold: true
+#| code-summary: "Startcode anzeigen"
+
+install.packages("ggplot2")
+library(ggplot2)
+
+data_candidates <- c(
+  "bundesliga_2024_25.csv",
+  "static/bundesliga_2024_25.csv"
+)
+
+data_file <- data_candidates[file.exists(data_candidates)][1]
+
+if (length(data_file) == 0 || is.na(data_file)) {
+  stop("Die Datei 'bundesliga_2024_25.csv' wurde nicht gefunden.")
+}
+
+matches <- read.csv(data_file, stringsAsFactors = FALSE)
+matches$date <- as.Date(matches$date)
+matches$match_id <- seq_len(nrow(matches))
+
+matches_long <- rbind(
+  data.frame(
+    match_id = matches$match_id,
+    matchday = matches$matchday,
+    team = matches$home_team,
+    opponent = matches$away_team,
+    home = 1L,
+    goals = matches$home_goals,
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    match_id = matches$match_id,
+    matchday = matches$matchday,
+    team = matches$away_team,
+    opponent = matches$home_team,
+    home = 0L,
+    goals = matches$away_goals,
+    stringsAsFactors = FALSE
+  )
+)
+
+matches_long$team <- factor(matches_long$team)
+matches_long$opponent <- factor(matches_long$opponent)
+```
+
+## Teil 1: Modell
+
+*goals beschreibt die Zielvariable, also die Variable, die mithilfe der anderen Variablen (home, team, opponent) erklärt werden soll. Das Modell beschreibt die erwartete Toranzahl eines Teams in Abhängigkeit davon, ob es zuhause (home) spielt, welches Team angreift (team) und gegen welchen Gegner gespielt wird (opponent). Dabei ist Bayer Leverkusen die Referenzkategorie, weshalb das Team nicht als eigener Koeffizient im Output erscheint. Der Intercept beschreibt den Basisfall des Poisson-Modells, während der mögliche Heimvorteil, der in der Bundesliga oft genannt wird, um zu sagen, dass die Heimmannschaft aufgrund des Austragungsortes einen Vorteil gegenüber der Auswärtsmannschaft hat, über den Koeffizienten home erfasst wird. Insgesamt modelliert das Poisson-Modell also die erwartete Toranzahl eines Teams für eine bestimmte Spielsituation.*
+
+```{r fit-model}
+#| echo: true
+
+fit_goals <- glm(
+  goals ~ home + team + opponent,
+  family = poisson(link = "log"),
+  data = matches_long
+)
+
+summary(fit_goals)
+```
+
+*Der Koeffizient home ist positiv (0.081380), was auf einen möglichen Heimvorteil hindeutet. Dieser "Vorteil" ist aber nicht statistisch signifikant (p-Wert = 0.208019). Der Team-Koeffizient von Bayern München liegt bei 0.307297, was bedeutet, dass Bayern München als angreifendes Team eine höhere erwartete Toranzahl angenommen wird als für die Referenzkategorie Bayer Leverkusen. Umgekehrt bedeutet opponentBayern München = -0.266114, dass andere Mannschaften gegen Bayern München im Durchschnitt weniger Tore erwarten können als gegen den Referenzgegner Bayer Leverkusen.*
+
+## Teil 2: Erwartete Tore
+
+```{r expected-goals}
+#| echo: true
+#| code-fold: true
+#| code-summary: "Code zur Berechnung der erwarteten Tore anzeigen"
+
+make_fixtures_with_lambda <- function(fit_goals, matches) {
+  fixtures_with_lambda <- matches[
+    ,
+    c("matchday", "date", "home_team", "away_team")
+  ]
+
+  team_levels <- fit_goals$xlevels$team
+  opponent_levels <- fit_goals$xlevels$opponent
+
+  newdata_home <- data.frame(
+    home = 1L,
+    team = factor(matches$home_team, levels = team_levels),
+    opponent = factor(matches$away_team, levels = opponent_levels)
+  )
+
+  newdata_away <- data.frame(
+    home = 0L,
+    team = factor(matches$away_team, levels = team_levels),
+    opponent = factor(matches$home_team, levels = opponent_levels)
+  )
+
+  fixtures_with_lambda$lambda_home <- predict(
+    fit_goals,
+    newdata = newdata_home,
+    type = "response"
+  )
+
+  fixtures_with_lambda$lambda_away <- predict(
+    fit_goals,
+    newdata = newdata_away,
+    type = "response"
+  )
+
+  return(fixtures_with_lambda)
+}
+
+fixtures_with_lambda <- make_fixtures_with_lambda(fit_goals, matches)
+
+head(fixtures_with_lambda, 10)
+```
+
+*Bei der Begegnung Borussia Mönchengladbach vs. Bayer Leverkusen lautet der erwartete Torwert für die Heimmannschaft Borussia Mönchengladbach 1.39 und für das Auswärtsteam Bayer Leverkusen 2.16 . Der Wert lambda zeigt noch kein Spielergebnis, sondern nur den Mittelwert der Poisson-Verteilung. Somit lässt sich sagen, dass das Modell Bayer Leverkusen offensiv stärker sieht und einen Vorteil für die Mannschaft erwartet. Wie das Ergebnis aussieht, lässt sich noch nicht genau sagen. Simulationen könnten sein: 1:2, 0:1, 1:3 oder auch 2:1 . Jedoch lässt sich sagen, dass ein Ergebnis mit mehr Toren für Leverkusen tendenziell wahrscheinlicher ist. Deutlich spannender hingegen ist die Begegnung Borussia Dortmund vs. Eintracht Frankfurt, da die Werte lambda viel näher beieinanderliegen, nämlich 1.91 für Dortmund zu 1.86 für Eintracht Frankfurt. Dementsprechend würden Spielsimulationen mit engen Ergebnissen wie Unentschieden oder knappe Siege öfter vorkommen als bei der Begegnung Borussia Mönchengladbach vs. Bayer Leverkusen oder bei der wohl eindeutigsten Begegnung VfL Wolfsburg vs. Bayern München.*
+
+## Teil 3: Saison-Simulation
+
+```{r simulate-season}
+#| echo: true
+#| code-fold: true
+#| code-summary: "Code zur Saison-Simulation anzeigen"
+
+build_league_table <- function(results_df) {
+  teams <- sort(unique(c(results_df$home_team, results_df$away_team)))
+
+  table_df <- data.frame(
+    team = teams,
+    played = 0L,
+    wins = 0L,
+    draws = 0L,
+    losses = 0L,
+    goals_for = 0L,
+    goals_against = 0L,
+    goal_diff = 0L,
+    points = 0L,
+    stringsAsFactors = FALSE
+  )
+
+  for (i in seq_len(nrow(results_df))) {
+    home_team <- results_df$home_team[i]
+    away_team <- results_df$away_team[i]
+    home_goals <- results_df$sim_home_goals[i]
+    away_goals <- results_df$sim_away_goals[i]
+
+    home_idx <- match(home_team, table_df$team)
+    away_idx <- match(away_team, table_df$team)
+
+    table_df$played[home_idx] <- table_df$played[home_idx] + 1L
+    table_df$played[away_idx] <- table_df$played[away_idx] + 1L
+
+    table_df$goals_for[home_idx] <- table_df$goals_for[home_idx] + home_goals
+    table_df$goals_against[home_idx] <- table_df$goals_against[home_idx] + away_goals
+    table_df$goals_for[away_idx] <- table_df$goals_for[away_idx] + away_goals
+    table_df$goals_against[away_idx] <- table_df$goals_against[away_idx] + home_goals
+
+    if (home_goals > away_goals) {
+      table_df$wins[home_idx] <- table_df$wins[home_idx] + 1L
+      table_df$losses[away_idx] <- table_df$losses[away_idx] + 1L
+      table_df$points[home_idx] <- table_df$points[home_idx] + 3L
+    } else if (home_goals < away_goals) {
+      table_df$wins[away_idx] <- table_df$wins[away_idx] + 1L
+      table_df$losses[home_idx] <- table_df$losses[home_idx] + 1L
+      table_df$points[away_idx] <- table_df$points[away_idx] + 3L
+    } else {
+      table_df$draws[home_idx] <- table_df$draws[home_idx] + 1L
+      table_df$draws[away_idx] <- table_df$draws[away_idx] + 1L
+      table_df$points[home_idx] <- table_df$points[home_idx] + 1L
+      table_df$points[away_idx] <- table_df$points[away_idx] + 1L
+    }
+  }
+
+  table_df$goal_diff <- table_df$goals_for - table_df$goals_against
+
+  table_df <- table_df[
+    order(
+      -table_df$points,
+      -table_df$goal_diff,
+      -table_df$goals_for,
+      table_df$team
+    ),
+  ]
+
+  table_df$position <- seq_len(nrow(table_df))
+  rownames(table_df) <- NULL
+
+  table_df <- table_df[
+    ,
+    c("position", "team", "points", "goal_diff")
+  ]
+
+  return(table_df)
+}
+
+simulate_season <- function(fixtures_with_lambda) {
+  results_df <- fixtures_with_lambda
+
+  results_df$sim_home_goals <- rpois(
+    n = nrow(results_df),
+    lambda = results_df$lambda_home
+  )
+
+  results_df$sim_away_goals <- rpois(
+    n = nrow(results_df),
+    lambda = results_df$lambda_away
+  )
+
+  return(results_df)
+}
+
+set.seed(123)
+n_sim <- 10000L
+
+# Idee:
+# - eine Matrix für die Punkte anlegen
+# - eine zweite Matrix für die Tabellenpositionen anlegen
+# - pro Simulation die Abschlusstabelle berechnen
+# - Punkte und Positionen teamweise in die Matrizen eintragen
+teams <- sort(unique(fixtures_with_lambda$home_team))
+n_teams <- length(teams)
+
+points_mat <- matrix(NA_real_, nrow = n_sim, ncol = n_teams)
+position_mat <- matrix(NA_integer_, nrow = n_sim, ncol = n_teams)
+colnames(points_mat) <- teams
+colnames(position_mat) <- teams
+
+for (sim in seq_len(n_sim)) {
+  simulated_results <- simulate_season(fixtures_with_lambda)
+  season_table <- build_league_table(simulated_results)
+
+  points_mat[sim, season_table$team] <- season_table$points
+  position_mat[sim, season_table$team] <- season_table$position
+}
+
+points_mat[1:6, 1:18]
+```
+
+## Teil 4: Auswertung und Visualisierung
+
+```{r analysis}
+#| echo: true
+#| code-fold: true
+#| code-summary: "Code zur Auswertung anzeigen"
+
+champion_probability <- colMeans(position_mat == 1)
+mean_points <- colMeans(points_mat)
+
+summary_table <- data.frame(
+  team = names(champion_probability),
+  champion_probability = as.numeric(champion_probability),
+  mean_points = as.numeric(mean_points),
+  row.names = NULL,
+  check.names = FALSE
+)
+
+summary_table <- summary_table[order(-summary_table$champion_probability), ]
+
+summary_table
+```
+
+### Erläuterung (die wichtigsten Ergebnisse)
+
+*(Die Auswertung der 10000 Simulationen zeigt deutlich, dass Bayern München mit großem Abstand der klare Favorit auf die Meisterschaft war und somit in der letzten Saison "verdient" gewonnen hat. Die geschätzte Meisterschaftswahrscheinlichkeit lag bei 94.95% und Bayern hatte mit 82 Punkten die mit Abstand höchste durchschnittliche Punktzahl. Darauf folgt Bayer Leverkusen als stärkster Verfolger, jedoch mit weitem Abstand, einer geringen Chance Meister zu werden (3%) und einer durchschnittlichen Punktzahl von 65 Punkten. Die links stehenden Zahlen im Dataframe zeigen die ursprüngliche Reihenfolge der Teams in der zunächst alphabetisch aufgebauten Tabelle, die nach dem Sortieren beibehalten wurde.)*
+
+```{r plot-champion-prob}
+#| echo: true
+
+ggplot(summary_table, aes(
+  x = reorder(team, champion_probability),
+  y = champion_probability
+)) +
+  geom_col(fill = "#1b6ca8") +
+  coord_flip() +
+  labs(
+    x = "Team",
+    y = "Meisterwahrscheinlichkeit",
+    title = "Geschätzte Meisterwahrscheinlichkeit aus 10000 Simulationen"
+  )
+```
+
+### Erläuterung (Visualisierung Balkendiagramm)
+
+*Das Balkendiagramm visualisiert die geschätzten Meisterwahrscheinlichkeiten aller 18 Teams aus den 10000 Simulationen und macht den enormen Unterschied zwischen Bayern München und dem restlichen Feld auf einen Blick sichtbar. Während der Bayern München-Balken die Skala fast vollständig ausfüllt (95%), ist nur Bayer Leverkusen als Verfolger noch erkennbar abgebildet. Bei den übrigen 16 Mannschaften liegt die Meisterwahrscheinlichkeit unter 1%, sodass deren Balken in der Auflösung des Diagramms kaum bzw. gar nicht sichtbar sind. Die visuelle Darstellung verdeutlicht damit deutlich besser als die reine Zahlentabelle, wie eindeutig die Tabellenspitze in der Saison 2024/25 vom Modell vorhergesagt wird.*
+
+```{r plot-team-points}
+#| echo: true
+
+team_order <- summary_table$team
+points_df <- data.frame(points_mat, check.names = FALSE)
+points_long <- stack(points_df)
+names(points_long) <- c("points", "team")
+
+ggplot(
+  transform(points_long, team = factor(as.character(team), levels = rev(team_order))),
+  aes(x = team, y = points)
+) +
+  geom_boxplot(fill = "#c16622", outlier.alpha = 0.25) +
+  coord_flip() +
+  labs(
+    x = "Team",
+    y = "Simulierte Punkte",
+    title = "Boxplots der simulierten Punkteverteilungen je Team"
+  )
+```
+
+### Erläuterung (Visualisierung Boxplot)
+
+*Der Boxplot zeigt für jedes Team die Verteilung der über alle 10000 Simulationen erreichten Punkte. Die Box umfasst dabei den Bereich zwischen dem 25%- und dem 75%-Quantil, der dicke Strich markiert den Median und die Punkte außerhalb der dünnen Linie (oberhalb und unterhalb) stellen Ausreißer dar. Sichtbar ist, dass Bayern München nicht nur die höchste mittlere Punktzahl erreicht, sondern auch eine vergleichsweise hoch liegende Verteilung hat, deren unteres Ende oft noch über dem oberen Ende der Verfolger liegt. Das verdeutlicht zusätzlich zur Meisterwahrscheinlichkeit die Dominanz des Teams in der Saison 2024/25. Bayer Leverkusen folgt mit deutlichem Abstand als zweitstärkstes Team, während sich das breite Mittelfeld in einem ähnlichen Punktebereich überlappt, sodass die Tabellenplätze dort von Saison zu Saison stark schwanken können. Am unteren Ende zeigen die Boxen von Bochum, Holstein Kiel und Heidenheim deutlich niedrigere Punktwerte und damit ein erhöhtes Abstiegsrisiko. Insgesamt macht der Boxplot sichtbar, dass das Modell zwar klare Tendenzen liefert, aber die einzelnen Saisonergebnisse aufgrund der Zufallskomponente der Poisson-Verteilung durchaus streuen können.*
+
+### Erläuterung (Grenzen des verwendeten Modells)
+
+-   *1.Unabhängigkeit von Heim-und Auswärtstoren: Das Modell simuliert die Tore beider Mannschaften unabhängig voneinander mit jeweils einer eigenen Poisson-Verteilung. In der Realität beeinflussen sich die beiden Teams jedoch gegenseitig, sodass das Team, welches früh in Führung geht z.B. daraufhin im Spielfluss defensiver agiert.*
+-   *2.Konstanter Heimvorteil: Der geschätzte Heimvorteil (Koeffizient "home") gilt im Modell für alle Teams gleichermaßen. Tatsächlich unterscheidet sich dieser Heimvorteil von Mannschaft zu Mannschaft, je nachdem wie z.B. die Zuschauerkulisse und/oder der Reiseaufwand des Gegners ist.*
+-   *3.Keine Berücksichtigung von Form, Verletzungen oder individuellen Faktoren der Spieler: Das Modell nutzt für jedes Team eine konstante Stärke über die gesamte Saison. Reale Einflüsse, wie Verletzungen wichtiger Spieler, Trainerwechsel oder zusätzliche Belastung durch internationale Wettbewerbe (z.B. Champions League) werden nicht berücksichtigt.*
